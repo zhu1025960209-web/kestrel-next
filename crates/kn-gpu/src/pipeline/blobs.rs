@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -673,6 +673,71 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Cache *loads* are not compiles. Keep these lanes free on a warm start;
+/// throttle only unbounded driver compiler allocations during the startup
+/// hold. Never delay in-game on-demand creation behind a cold preload gate.
+struct ColdGate {
+    active: Mutex<usize>,
+    changed: Condvar,
+    limit: usize,
+    peak: AtomicU64,
+}
+
+fn cold_limit(logical: usize, free: Option<u64>) -> usize {
+    let max = match free {
+        Some(n) if n < 2 << 30 => 2,
+        Some(n) if n < 4 << 30 => 4,
+        _ => 8,
+    };
+    (logical / 2).clamp(2, max)
+}
+
+static COLD: OnceLock<ColdGate> = OnceLock::new();
+
+pub(super) fn cold_peak() -> u64 {
+    COLD.get().map_or(0, |gate| gate.peak.load(Relaxed))
+}
+
+impl ColdGate {
+    fn new(limit: usize) -> Self {
+        Self { active: Mutex::new(0), changed: Condvar::new(), limit, peak: AtomicU64::new(0) }
+    }
+
+    fn enter(&self) -> ColdPermit<'_> {
+        let mut n = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= self.limit {
+            n = self.changed.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        self.peak.fetch_max(*n as u64, Relaxed);
+        ColdPermit(self)
+    }
+}
+
+struct ColdPermit<'a>(&'a ColdGate);
+
+impl Drop for ColdPermit<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        self.0.changed.notify_one();
+    }
+}
+
+fn cold_permit() -> Option<ColdPermit<'static>> {
+    if !super::holding_input() || !crate::host::compact_memory() {
+        return None;
+    }
+    let gate = COLD.get_or_init(|| {
+        let free = crate::host::available_physical_ram();
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let limit = cold_limit(logical, free);
+        tracing::info!(limit, ram_free_mib = free.map(|v| v >> 20), "compact memory: cold driver compile limit");
+        ColdGate::new(limit)
+    });
+    Some(gate.enter())
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -740,6 +805,7 @@ pub(crate) fn pipeline(
     };
     let created = Instant::now();
     let pso = {
+        let _permit = cold_permit();
         let _call = call("make", name);
         invoke_create(name, kind_name, "make", || create(None))?
     };
@@ -968,6 +1034,32 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod seh_tests {
     use super::*;
+
+    #[test]
+    fn cold_limits_leave_cache_hits_and_live_requests_outside_gate() {
+        assert_eq!(cold_limit(32, Some(570 << 20)), 2);
+        assert_eq!(cold_limit(32, Some(2 << 30)), 4);
+        assert_eq!(cold_limit(32, Some(4 << 30)), 8);
+        assert_eq!(cold_limit(6, None), 3);
+        let gate = ColdGate::new(2);
+        let first = gate.enter();
+        let second = gate.enter();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = &gate;
+            let handle = scope.spawn(move || {
+                let _permit = shared.enter();
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(15)).is_err());
+            drop(first);
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            handle.join().unwrap();
+        });
+        drop(second);
+        assert_eq!(gate.peak.load(Relaxed), 2);
+        assert_eq!(*gate.active.lock().unwrap(), 0);
+    }
 
     #[test]
     fn compiler_guard_defaults_to_amd_and_honors_env_override() {

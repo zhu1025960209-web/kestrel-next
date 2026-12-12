@@ -481,12 +481,19 @@ fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
 }
 
+/// Normal submissions run every detached part in order. Repeated or omitted
+/// parts need a membership test, not a count comparison (e.g. [0, 0]).
+fn all_parts_ran(count: usize, ran: &[usize]) -> bool {
+    ran.len() == count && ran.iter().copied().eq(0..count)
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let all_ran = all_parts_ran(lists.len(), ran);
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -498,7 +505,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !all_ran && !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -548,7 +555,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !all_ran && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -773,14 +780,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, std::ops::Range<usize>)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -809,7 +816,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        // A repeated list may reuse this range only when it contains no wait.
+        let begin = parts.last().expect("initial part").1.len();
+        let pieces = earlier
             .into_iter()
             .map(|part| {
                 (
@@ -821,16 +830,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     },
                 )
             })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
+            .chain(std::iter::once((
+                gate,
+                Detached { host, _uploads: uploads, _state: Some(state) },
+            )));
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -840,9 +843,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            places.push(place);
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        let entry = parts.len() - 1;
+        seen.push((this, single.then(|| (entry, begin..parts[entry].1.len()))));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -869,6 +872,46 @@ fn taking(list: &List, host: &crate::host::HostList) {
     });
 }
 
+/// Each title list owns a contiguous range of parts, even if another
+/// occurrence replays those parts. Avoid a separate Vec for each list.
+/// For tiny batches use inline storage; larger batches look up by identity.
+enum PartIndex {
+    Inline { entries: [(usize, usize, usize); 8], used: usize },
+    Large(crate::host::FastMap<usize, (usize, usize)>),
+}
+
+impl PartIndex {
+    fn new(count: usize) -> Self {
+        if count <= 8 {
+            Self::Inline { entries: [(0, 0, 0); 8], used: 0 }
+        } else {
+            let mut map = crate::host::FastMap::default();
+            map.reserve(count);
+            Self::Large(map)
+        }
+    }
+
+    fn replay(&self, key: usize) -> Option<std::ops::Range<usize>> {
+        match self {
+            Self::Inline { entries, used } => entries[..*used].iter()
+                .find(|&&(id, _, _)| id == key).map(|&(_, a, b)| a..b),
+            Self::Large(map) => map.get(&key).map(|&(a, b)| a..b),
+        }
+    }
+
+    fn record(&mut self, key: usize, range: std::ops::Range<usize>) {
+        match self {
+            Self::Inline { entries, used } => {
+                entries[*used] = (key, range.start, range.end);
+                *used += 1;
+            }
+            Self::Large(map) => {
+                map.insert(key, (range.start, range.end));
+            }
+        }
+    }
+}
+
 /// Takes the host sides of submitted lists without waits for memory values
 /// (each once, however often the submission names it) and leaves each list
 /// a closed host list for its next reset ([`spare_list`]): what was taken,
@@ -876,16 +919,15 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
+    let mut taken = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    let mut seen = PartIndex::new(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+        if let Some(range) = seen.replay(this as usize) {
+            order.extend(range);
             continue;
         }
         let Some(fresh) = spare_list() else {
@@ -902,23 +944,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock());
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock(), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let begin = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        order.extend(begin..taken.len());
+        seen.record(this as usize, begin..taken.len());
     }
     (taken, order)
 }
@@ -3302,5 +3342,44 @@ mod exclusive_cell_tests {
         assert!(legacy_buffer_barrier_needs_uav(&mk_trans(0, 0x8, 0x40), true));
         assert!(legacy_buffer_barrier_needs_uav(&mk_trans(0, 0x40, 0x8), true));
         assert!(legacy_buffer_barrier_needs_uav(&mk_trans(0, 0, 0x40), true));
+    }
+}
+
+#[cfg(test)]
+mod submission_index_tests {
+    use super::{PartIndex, all_parts_ran};
+
+    #[test]
+    fn replay_ranges_match_explicit_parts_with_duplicates_and_skips() {
+        for n in [0, 1, 2, 7, 8, 9, 17, 78, 153, 257] {
+            let mut index = PartIndex::new(n);
+            let mut reference = std::collections::BTreeMap::new();
+            let mut at = 0;
+            let mut expected = Vec::new();
+            let mut order = Vec::new();
+            for i in 0..n {
+                let key = (i * 13 + 1) % 37;
+                if key == 0 { continue; }
+                let parts = reference.entry(key).or_insert_with(|| {
+                    let count = 1 + key % 4;
+                    let start = at;
+                    at += count;
+                    (start..at).collect::<Vec<usize>>()
+                });
+                expected.extend_from_slice(parts);
+                if let Some(range) = index.replay(key) {
+                    order.extend(range);
+                } else {
+                    let range = parts[0]..at;
+                    index.record(key, range.clone());
+                    order.extend(range);
+                }
+            }
+            assert_eq!(order, expected);
+            assert_eq!(all_parts_ran(at, &order), expected.len() == at);
+        }
+        assert!(!all_parts_ran(2, &[0, 0]));
+        assert!(!all_parts_ran(3, &[0, 2]));
+        assert!(!all_parts_ran(2, &[1, 0]));
     }
 }

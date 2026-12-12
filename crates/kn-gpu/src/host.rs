@@ -675,16 +675,24 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     COPY_RUNS_SCRATCH.with(|cell| {
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
-        if items.capacity() < n {
-            items.reserve(n - items.capacity());
-        }
+        items.reserve(n);
+        let mut ordered_disjoint = true;
+        let mut previous = (0, 0);
         let mut any_zero = false;
         for i in 0..n {
             let (to, at, len) = get(i);
             if len == 0 {
                 any_zero = true;
             }
-            items.push((to, at, at.saturating_add(len), i as u32));
+            let end = at.saturating_add(len);
+            ordered_disjoint &= end > at && (to, at) >= previous;
+            previous = (to, end);
+            items.push((to, at, end, i as u32));
+        }
+        // Ordered nonempty writes to disjoint ranges can never overwrite
+        // one another. Preserve their indices without building the overlap map.
+        if ordered_disjoint {
+            return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
@@ -830,6 +838,16 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    #[test]
+    fn ordered_upload_batches_keep_all_indices_and_fall_back_on_alias() {
+        let mut input: Vec<_> = (0..128).map(|i| (1 + i / 32, ((i % 32) * 8) as u64, 8_u64)).collect();
+        assert_eq!(copy_runs_core(input.len(), |i| input[i]), [Vec::from_iter(0..128)]);
+        for extra in [(4, 240, 16), (4, 255, 48), (2, 40, 0), (5, 0, 1)] {
+            input.push(extra);
+            assert_eq!(copy_runs_core(input.len(), |i| input[i]), copy_runs_ref(&input));
+        }
+    }
 
     /// A tail's zeros come in pieces of the zeros' size at most, end to
     /// end from the upload's end, all of the tail and nothing past it.
@@ -984,6 +1002,11 @@ static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// last).
 pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+}
+
+/// A single atomic load, even at start-up, for callers holding upload locks.
+pub(crate) fn coarse_ms() -> u64 {
+    COARSE_MS.load(Ordering::Relaxed)
 }
 
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
@@ -2337,6 +2360,18 @@ pub fn low_ram_host() -> bool {
             }
         }
         on
+    })
+}
+
+/// The new staging and compiler limits can be disabled without disabling
+/// the existing low-RAM guard or changing the title's visual settings.
+pub(crate) fn compact_memory() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| {
+        let enabled = low_ram_host()
+            && kn_core::env_os("KN_COMPACT_MEMORY").is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(enabled, "compact memory: bounded preload and smaller staging arenas");
+        enabled
     })
 }
 
@@ -6243,33 +6278,46 @@ fn touches_other(
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let old_len = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
+    if ranges.len() != old_len {
+        merge_ranges(ranges);
     }
-    *ranges = out;
 }
 
-/// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
+fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    // dedup_by passes the later element first, and keeps the earlier one.
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            return false;
+        }
+        last.1 = last.1.max(next.1);
+        true
+    });
+}
+
+/// Join touching / overlapping intervals within each owner, never across owners.
 fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    let old_len = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
-        }
+    if ranges.len() != old_len {
+        merge_copy_ranges(ranges);
     }
-    *ranges = out;
+}
+
+fn merge_copy_ranges(ranges: &mut Vec<(usize, usize, usize)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        if next.0 != last.0 || next.1 > last.2 {
+            return false;
+        }
+        last.2 = last.2.max(next.2);
+        true
+    });
 }
 
 /// Whether anything is in the air.
@@ -9743,29 +9791,34 @@ impl Host {
             }
             in_hand.clear();
             // What is still in the air, from the flights that are.
-            written.clear();
-            by_copy.clear();
+            written.reuse();
+            by_copy.reuse();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
+            // Rebuild the two ledgers directly, without temporary mirrors under
+            // the relay lock. Empty / backwards ranges never count as writes.
+            let mut add = |(owner, a, b): (usize, usize, usize)| {
+                if a < b {
+                    written.push((a, b));
+                    by_copy.push((owner, a, b));
+                }
+            };
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     for (shadow, r) in &flight.back {
                         let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        for &(a, b) in r {
+                            add((owner, a, b));
+                        }
                     }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
+                    for &(a, b) in &flight.backs {
+                        add((0, a, b));
                     }
+                    closed_in_line(&flight.closed).for_each(&mut add);
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            merge_ranges(written);
+            merge_copy_ranges(by_copy);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -9974,6 +10027,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            submit_scratch::sent(lists.len());
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10009,6 +10063,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            submit_scratch::sent(end - start);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -10383,7 +10438,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[Some(list.list.clone().into())])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -10550,9 +10605,10 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
-        let setup = runs.iter().any(|r| r.repeat().syncs);
+        let mut setup = false;
         for r in runs {
             let repeat = r.repeat();
+            setup |= repeat.syncs;
             if repeat.again {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
@@ -10564,7 +10620,7 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         let send_batch = crate::perf_flags::opt_send_batch();
-        let mut pre_graphics_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(4);
+        let mut pre_graphics_lists = Vec::new();
         self.object_send(this_submission, send_batch.then_some(&mut pre_graphics_lists));
         if send_batch && crate::perf_flags::opt_copy_batch() {
             self.early_copy_kickoff(this_submission);
@@ -10576,9 +10632,11 @@ impl Host {
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        let mut scratch = submit_scratch::Lists::take(runs.len());
+        let lists = &mut scratch.0;
+        // Only per-list diagnostics use these indices.
+        #[cfg(feature = "diagnostics")]
+        let mut firsts = if !late && timing_on() { Vec::with_capacity(runs.len()) } else { Vec::new() };
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -10670,10 +10728,8 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
-        // Where groups of `lists` end ([`Host::send_groups`]), and per run
-        // the group its list is in.
+        // Record only group boundaries, not one group number per run.
         let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -10704,7 +10760,10 @@ impl Host {
             }
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            if !late && timing_on() {
+                firsts.push(lists.len());
+            }
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -10729,7 +10788,8 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                // ID3D12CommandList is the base interface, no QueryInterface needed.
+                lists.push(Some(list.list.clone().into()));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10737,7 +10797,6 @@ impl Host {
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
-            groups_of.push(ends.len());
             if late && list.ends_at_write() {
                 ends.push(lists.len());
             }
@@ -10897,7 +10956,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, lists, &ends)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -10907,29 +10966,23 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            // One acquisition per run for both kinds of landing notes. Lists
+            // remain detached and closed until their flight has landed.
+            let mut backs = Vec::new();
+            let mut writes = Vec::new();
+            let mut group = 0;
+            for list in runs {
+                let d = list.deferred();
+                for &(_, at, [row, rows, pitch]) in &d.backs {
+                    if row != 0 && rows != 0 {
+                        let span = (rows - 1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(d.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                group += usize::from(d.ends_at_write);
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -11053,7 +11106,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
@@ -14361,40 +14413,14 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// The swap chain's buffers: three, or what `KN_SWAP_BUFFERS` asks (2 to
-/// 4). With frame generation two pictures or more are presented to each of
-/// the title's, and with two buffers a present of ours waited for a buffer
-/// to come free, under the presenting side's lock, which the title's present
-/// waits for (`crate::dlssfg`): the frame it ends waited with it.
-fn buffers() -> u32 {
-    static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BUFFERS.get_or_init(|| {
-        let asked = kn_core::env_var("KN_SWAP_BUFFERS").ok();
-        match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
-            None => 3,
-            Some(Ok(n)) if (2..=4).contains(&n) => n,
-            Some(_) => {
-                tracing::warn!("swap chain: KN_SWAP_BUFFERS={} is not 2 to 4; 3 are made", asked.unwrap_or_default());
-                3
-            }
-        }
-    })
-}
+mod submit_scratch;
+mod swap_policy;
+mod window_stats;
 
-/// Whether the swap chain was made to present without waiting for the
-/// screen's refresh and with tearing allowed (the system says it can:
-/// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
-/// screen when it is made, which a screen of variable refresh follows
-/// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
-/// window as on the whole screen. Set where the swap chain is made.
+/// Tearing permitted for the current present. The creation flag lives
+/// separately on the presenter and must survive all calls to ResizeBuffers.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The swap chain's flags, at its making and at every resize (which must
-/// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
-}
 
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
@@ -14403,6 +14429,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    policy: swap_policy::Policy,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -14743,10 +14770,9 @@ struct Meter {
     present: PresentTimes,
     since: std::time::Instant,
     frames: u32,
-    copy_stats_frames: u64,
+    window: window_stats::Window,
     drawn: u64,
     frame_drawn: u64,
-    logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -14763,10 +14789,9 @@ impl Meter {
             present: PresentTimes::default(),
             since: now,
             frames: 0,
-            copy_stats_frames: 0,
+            window: window_stats::Window::default(),
             drawn,
             frame_drawn: drawn,
-            logged: now,
             presented: None,
             intervals: Vec::new(),
             plots: Plots::new(),
@@ -14831,21 +14856,21 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        self.copy_stats_frames += 1;
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
-        let elapsed = self.since.elapsed();
+        let elapsed = now.duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
         crate::dlssfg::line();
-        let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let drawn = now_drawn;
+        let count = self.frames;
+        let frames = f64::from(count);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions, ms waiting for GPU fences in submit,
         // and ms in the presentation path (including any synchronous FG work).
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -14854,6 +14879,7 @@ impl Meter {
         let [direct_ms, handoff_ms, proxy_ms] = self.present.take_ms(frames);
         let present_ms = direct_ms + handoff_ms + proxy_ms;
         let (rec_ms, rec_calls_k) = crate::recstat::take_frame_stats(frames);
+        self.window.add(elapsed, count, [draws, rec_ms, cpu, gpu, present_ms]);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -15007,9 +15033,10 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            self.logged = std::time::Instant::now();
+        if self.window.elapsed >= std::time::Duration::from_secs(5) {
+            let window = std::mem::take(&mut self.window);
             self.intervals_line();
+            window.report();
             let alod_target = ADAPTIVE_LOD_TARGET_FPS.load(Ordering::Relaxed);
             if alod_target > 0 {
                 let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
@@ -15154,7 +15181,9 @@ impl Meter {
                 wb_recreations_total = crate::shadow::WB_RECREATIONS.load(Ordering::Relaxed),
                 "present breakdown"
             );
-            let line_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
+            let line_frames = window.frames as f64;
+            submit_scratch::report(line_frames);
+            crate::staging::report(memory.map(|(physical, _)| physical));
             crate::listfast::line(line_frames);
             crate::barriers::coalesce_line(line_frames);
             crate::draw::table_cache_line_ended();
@@ -15165,7 +15194,7 @@ impl Meter {
             });
             if crate::cardzones::times() {
                 let [idle, behind, stood, both, graphics, compute] = cc5;
-                let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+                let busy = window.busy(idle);
                 tracing::info!(
                     "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
                      {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -16517,7 +16546,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(p.policy.buffers, width, height, format, p.policy.flags())
             };
             match resized {
                 Ok(()) => {
@@ -16538,6 +16567,7 @@ impl Host {
                 }
             }
         }
+        p.policy.refresh((width, height), monitor_cap);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -16752,19 +16782,13 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = kn_core::env_var("KN_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = monitor_physical_size(hwnd)
-                .is_some_and(|(mw, mh)| width > mw || height > mh);
-            // Keep OVERSIZED_SWAPCHAIN so borderless fullscreen uses DWM Composed Flip (+1px height)
-            // on monitors smaller than the swap chain (preventing DSC Direct-Flip black screens),
-            // while still allowing DXGI_PRESENT_ALLOW_TEARING inside Composed Flip to avoid 16.7ms
-            // VSync quantization jitter (unless KN_NO_TEARING=1 is explicitly requested).
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let policy = swap_policy::Policy::for_window(
+                (width, height),
+                monitor_physical_size(hwnd),
+                asked.is_ok() && tearing.as_bool(),
+            );
+            OVERSIZED_SWAPCHAIN.store(policy.oversized, Ordering::Relaxed);
+            TEARING.store(policy.created_with_tearing, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -16774,9 +16798,9 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: policy.buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: policy.flags().0 as u32,
                 ..Default::default()
             };
             // Intel's XeSS frame generation swap chain where it is asked for and can be
@@ -16842,12 +16866,13 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
-                buffers = buffers(),
+                buffers = policy.buffers,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                policy,
                 width,
                 height,
                 format,

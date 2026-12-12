@@ -53,10 +53,18 @@ param(
     [string]$FsrFgProxy = '',
     [ValidateSet('', '0', '1')]
     [string]$EvenPacing = '',
-    [ValidateSet('', '0', '1')]
+    [ValidateSet('', '0', '1', 'auto')]
     [string]$NoTearing = '',
-    [ValidateSet('', '2', '3', '4')]
-    [string]$SwapBuffers = ''
+    [ValidateSet('', '2', '3', '4', 'auto')]
+    [string]$SwapBuffers = '',
+    [ValidateSet('', 'legacy', 'adaptive')]
+    [string]$PresentWaitMode = '',
+    [ValidateSet('', 'K', 'M')]
+    [string]$DlssPreset = '',
+    [ValidateSet('auto', '0', '1')]
+    [string]$CompactMemory = 'auto',
+    [switch]$PacingTrace,
+    [switch]$UploadGrace
 )
 
 $ErrorActionPreference = 'Stop'
@@ -367,6 +375,12 @@ if ($FsrFgProxy -ne '')                  { $envVars['KN_FSR_FG_PROXY']     = $Fs
 if ($EvenPacing -ne '')                  { $envVars['KN_EVEN_PACING']      = $EvenPacing }
 if ($NoTearing -ne '')                   { $envVars['KN_NO_TEARING']       = $NoTearing }
 if ($SwapBuffers -ne '')                 { $envVars['KN_SWAP_BUFFERS']     = $SwapBuffers }
+if ($PresentWaitMode)                    { $envVars['KN_PRESENT_WAIT_MODE'] = $PresentWaitMode }
+if ($DlssPreset)                         { $envVars['KN_DLSS_PRESET']       = $DlssPreset }
+if ($PacingTrace)                        { $envVars['KN_PACING_TRACE']      = '1' }
+if ($UploadGrace)                        { $envVars['KN_UPLOAD_GRACE']      = '1' }
+if ($CompactMemory -ne 'auto')           { $envVars['KN_COMPACT_MEMORY']    = $CompactMemory }
+if ($CompactMemory -eq '1')              { $envVars['KN_LOW_RAM']           = '1' }
 if ($PipelineWaitMs)                     { $envVars['KN_PIPELINE_WAIT_MS'] = $PipelineWaitMs }
 if ($Rt -eq 'on')                        { $envVars['KN_RT']               = '1' }
 elseif ($Rt -eq 'off')                   { $envVars['KN_RT']               = '0' }

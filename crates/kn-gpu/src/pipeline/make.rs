@@ -549,7 +549,10 @@ fn parse_hold_drawn(value: Option<&str>) -> bool {
 /// worker makes only what the title waits for.
 fn background_workers() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| parse_background_workers(kn_core::env_var("KN_PIPELINE_BACKGROUND_THREADS").ok().as_deref()))
+    *COUNT.get_or_init(|| {
+        let requested = parse_background_workers(kn_core::env_var("KN_PIPELINE_BACKGROUND_THREADS").ok().as_deref());
+        if crate::host::compact_memory() { 1 } else { requested }
+    })
 }
 
 fn parse_background_workers(value: Option<&str>) -> usize {
@@ -1413,6 +1416,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+/// Apply the same warm-up policy before materializing shader containers
+/// on compact hosts and in the legacy in-memory path.
+fn wanted_recipe(
+    listed: &super::created::Listed, drawn: &HashSet<String>,
+    dispatched: &HashSet<String>, with_variant: &HashSet<String>,
+) -> (bool, bool) {
+    let key = listed.key();
+    if matches!(listed.shaders.as_slice(), [(stage, _)] if *stage == "compute") {
+        (dispatched.is_empty() || dispatched.contains(&key), false)
+    } else {
+        (drawn.contains(&key), with_variant.contains(&key) || drawn.contains(&quad_key(&key)))
+    }
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1439,39 +1456,11 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("kn-pipelines-listed".into()).spawn(move || {
         crate::host::background_thread();
         let began = Instant::now();
-        let list = super::created::list();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = if drawn_only {
-            HashSet::new()
-        } else {
-            list.iter()
-                .filter(|listed| with_variant.contains(&listed.key()))
-                .filter_map(|listed| Some(listed.graphics()?.target_set()))
-                .collect()
-        };
         let dispatched = dispatched_list();
-        let [mut queued, mut variants, mut without_shader, mut skipped_low_ram] = [0u64; 4];
-        for listed in &list {
-            let (want_base, want_quad) = if drawn_only {
-                let key = listed.key();
-                let is_compute = matches!(listed.shaders.as_slice(), [(stage, _)] if *stage == "compute");
-                let base_needed = if is_compute {
-                    dispatched.is_empty() || dispatched.contains(&key)
-                } else {
-                    drawn_before(&key)
-                };
-                let quad_needed = !is_compute
-                    && (with_variant.contains(&key) || drawn_before(&quad_key(&key)));
-                if !base_needed && !quad_needed {
-                    skipped_low_ram += 1;
-                    continue;
-                }
-                (base_needed, quad_needed)
-            } else {
-                (true, true)
-            };
+        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let mut enqueue = |listed: &super::created::Listed, want_base: bool, want_quad: bool,
+                           stored: &mut super::created::ListedShaders<'_>, target_sets: &HashSet<String>| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1479,7 +1468,7 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
-                continue;
+                return;
             };
             let graphics = listed.graphics();
             let variant = if drawn_only {
@@ -1496,12 +1485,67 @@ fn listed() {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
-        }
+        };
+        let compact = drawn_only && crate::host::compact_memory();
+        let selection = if compact && let Some(dir) = super::blobs::dir() {
+            match super::created::Selection::read(dir, |recipe| {
+                wanted_recipe(recipe, drawn_list(), dispatched, &with_variant)
+            }) {
+                Ok(selected) => Some(selected),
+                Err(e) => {
+                    tracing::warn!(error = %e, "compact warm-up: falling back to full cache reader");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut skipped_low_ram = 0;
+        let (count, sets) = if let Some(selected) = selection {
+            let mut stored = selected.index();
+            let target_sets = HashSet::new();
+            for (recipe, base, quad) in &selected.recipes {
+                enqueue(recipe, *base, *quad, &mut stored, &target_sets);
+            }
+            skipped_low_ram = selected.scanned - selected.recipes.len();
+            let payload: usize = selected.containers.iter().map(|(_, bytes)| bytes.len()).sum();
+            tracing::info!(
+                scanned = selected.scanned, retained = selected.recipes.len(),
+                containers = selected.containers.len(), payload_kib = payload >> 10,
+                "compact warm-up: selected pipeline cache"
+            );
+            (selected.scanned, 0)
+        } else {
+            let list = super::created::list();
+            let bytes = super::created::container_bytes();
+            let mut stored = super::created::ListedShaders::new(&bytes);
+            let target_sets: HashSet<String> = if drawn_only {
+                HashSet::new()
+            } else {
+                list.iter()
+                    .filter(|listed| with_variant.contains(&listed.key()))
+                    .filter_map(|listed| Some(listed.graphics()?.target_set()))
+                    .collect()
+            };
+            for listed in &list {
+                let (base, quad) = if drawn_only {
+                    wanted_recipe(listed, drawn_list(), dispatched, &with_variant)
+                } else {
+                    (true, true)
+                };
+                if base || quad {
+                    enqueue(listed, base, quad, &mut stored, &target_sets);
+                } else {
+                    skipped_low_ram += 1;
+                }
+            }
+            (list.len(), target_sets.len())
+        };
         tracing::info!(
-            listed = list.len(),
+            listed = count,
             queued,
             quad_mask_variants = variants,
-            their_target_sets = target_sets.len(),
+            their_target_sets = sets,
             without_a_stored_shader = without_shader,
             skipped_speculative_low_ram = skipped_low_ram,
             ms = began.elapsed().as_millis() as u64,
@@ -1666,6 +1710,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
+                        cold_parallel_peak = super::blobs::cold_peak(),
                         from_cache = super::blobs::LOADED.load(Ordering::Relaxed),
                         compiled = super::blobs::MADE.load(Ordering::Relaxed),
                         skipped_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -2067,7 +2112,12 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
         None => default_workers,
     };
-    tracing::info!(workers, low_ram = crate::host::low_ram_host(), "host pipeline workers: started");
+    // Cache hits still get the requested loader parallelism. Only actual
+    // cold driver compiles take a permit, after a cache miss or refusal.
+    tracing::info!(
+        workers, low_ram = crate::host::low_ram_host(), background = background_workers(),
+        "host pipeline workers: started"
+    );
     workers
 }
 
@@ -2474,6 +2524,58 @@ mod tests {
         assert_eq!(parse_background_workers(Some(" 4 ")), 4);
         assert_eq!(parse_background_workers(Some("0")), 1);
         assert_eq!(parse_background_workers(Some("99")), 32);
+    }
+
+    /// Run in a fresh test process per mode. Hash the same ordered warm-up
+    /// inputs as the real queue, without compiling shaders or writing files.
+    #[test]
+    #[ignore = "offline read-only comparison: set KN_LIST_BENCH_DIR, KN_COMPACT_BENCH=0 or 1"]
+    fn measure_compact_recipe_selection() {
+        use super::super::{blobs, created};
+        let dir = std::path::PathBuf::from(std::env::var_os("KN_LIST_BENCH_DIR").unwrap());
+        let compact = std::env::var("KN_COMPACT_BENCH").unwrap() == "1";
+        blobs::use_pipeline_cache(dir.clone());
+        let started = Instant::now();
+        let quads = created::quads();
+        let (drawn, _) = created::drawn();
+        let dispatched = created::dispatched();
+        let want = |r: &created::Listed| wanted_recipe(r, &drawn, &dispatched, &quads);
+        let mut hash = blake3::Hasher::new();
+        let (mut retained, mut references, mut missing) = (0, 0, 0);
+        let mut resolve = |recipe: &created::Listed, base: bool, quad: bool, stored: &mut created::ListedShaders<'_>| {
+            hash.update(recipe.key().as_bytes());
+            hash.update(&[base as u8, quad as u8]);
+            retained += 1;
+            for (stage, short) in &recipe.shaders {
+                if let Some(shader) = stored.resolve(stage, short) {
+                    hash.update(shader.stage.as_bytes());
+                    hash.update(blake3::hash(&shader.container).as_bytes());
+                    references += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+        };
+        let (scanned, bytes) = if compact {
+            let selection = created::Selection::read(&dir, want).unwrap();
+            let mut stored = selection.index();
+            for (recipe, base, quad) in &selection.recipes {
+                resolve(recipe, *base, *quad, &mut stored);
+            }
+            (selection.scanned, selection.containers.iter().map(|(_, b)| b.len()).sum::<usize>())
+        } else {
+            let all = created::list();
+            let data = created::container_bytes();
+            let mut stored = created::ListedShaders::new(&data);
+            for recipe in &all {
+                let (base, quad) = want(recipe);
+                if base || quad { resolve(recipe, base, quad, &mut stored); }
+            }
+            (all.len(), data.len())
+        };
+        assert!(scanned > 0 && retained > 0 && references > 0);
+        let elapsed = started.elapsed().as_millis();
+        println!("compact={compact} scanned={scanned} retained={retained} bytes={bytes} refs={references} missing={missing} ms={elapsed} digest={}", hash.finalize());
     }
 
     #[test]

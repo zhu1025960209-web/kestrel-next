@@ -4,6 +4,13 @@
 
 use std::sync::OnceLock;
 
+/// Telemetry is opt-in, independently of the performance options below.
+#[inline]
+pub(crate) fn pacing_trace() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| kn_core::env_var("KN_PACING_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {

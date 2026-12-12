@@ -2129,6 +2129,8 @@ impl HeapPassGate {
     }
 
     fn enter_claimed(&self, stamp: u64) -> Option<HeapPass<'_>> {
+        // Time only the winning recorder, not every list of the same frame.
+        let claim_time = crate::perf_flags::pacing_trace().then(std::time::Instant::now);
         let mut started = self.started.lock().unwrap_or_else(|e| {
             // The protected value is a stamp, not the descriptor cache. Drop
             // has already reopened the unfinished claim before unlocking.
@@ -2140,12 +2142,13 @@ impl HeapPassGate {
         }
         let retry = *started == stamp;
         *started = stamp;
-        Some(HeapPass { gate: self, stamp, retry, _lock: started })
+        Some(HeapPass { gate: self, stamp, retry, claim_time, _lock: started })
     }
 }
 
 struct HeapPass<'a> {
     gate: &'a HeapPassGate,
+    claim_time: Option<std::time::Instant>,
     stamp: u64,
     retry: bool,
     _lock: std::sync::MutexGuard<'a, u64>,
@@ -4545,11 +4548,16 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        let claim_time = pass.claim_time;
         pass.finish();
+        let sweep_us = started.elapsed().as_micros() as u64;
+        if let Some(claim) = claim_time {
+            sweep_trace::note(started.saturating_duration_since(claim).as_micros() as u64, sweep_us);
+        }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(sweep_us, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -7535,6 +7543,7 @@ impl State {
 }
 
 mod ambient_pass;
+pub(crate) mod sweep_trace;
 
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
