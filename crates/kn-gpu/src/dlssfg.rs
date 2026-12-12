@@ -985,6 +985,8 @@ impl Drop for NgxFeature {
     }
 }
 
+mod deadlines;
+
 /// One of our pictures to show.
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
@@ -2033,7 +2035,7 @@ fn queue_shown(
         }
         p.proxy_rect = Some(rect);
         drop(presenting);
-        return Some(present_on(&chain));
+        return Some(present_on(&chain, None));
     }
     // All of them for the pacer, the first due now and the others and the
     // title's own at even steps of its frame time: only the pacer calls
@@ -2069,18 +2071,24 @@ pub(crate) fn before_resize() {
 /// title's own present times do not say. With them, of the title's frames
 /// its own picture shown late (the next one was there) and the generated
 /// pictures let go.
-fn shown_pacing() {
-    struct Shown {
+fn shown_pacing(scheduled: Option<(Instant, Shown)>, start: Instant, returned: Instant) {
+    struct ShownStats {
         last: Option<Instant>,
         logged: Instant,
         intervals: Vec<u32>,
+        deadlines: deadlines::Trace,
     }
-    static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+    static SHOWN: Mutex<Option<ShownStats>> = Mutex::new(None);
     static LATE_LOGGED: AtomicU64 = AtomicU64::new(0);
     static DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
     let now = Instant::now();
     let mut held = held(&SHOWN);
-    let s = held.get_or_insert_with(|| Shown { last: None, logged: now, intervals: Vec::new() });
+    let s = held.get_or_insert_with(|| ShownStats {
+        last: None, logged: now, intervals: Vec::new(), deadlines: deadlines::Trace::default(),
+    });
+    if crate::perf_flags::pacing_trace() {
+        s.deadlines.note(scheduled, start, returned);
+    }
     if let Some(last) = s.last.replace(now) {
         let us = now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
         // A pause (a menu, a loading screen): not a step between pictures.
@@ -2093,8 +2101,11 @@ fn shown_pacing() {
     }
     let seconds = now.duration_since(s.logged).as_secs_f64();
     s.logged = now;
+    let deadlines = std::mem::take(&mut s.deadlines);
+    s.deadlines = deadlines.continuation();
     let mut times = std::mem::take(&mut s.intervals);
     drop(held);
+    deadlines.report();
     if times.len() < 2 {
         return;
     }
@@ -2149,16 +2160,17 @@ fn enable_high_res_timer() {
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
 /// under [`PRESENTING`].
-fn present_on(swap_chain: &IDXGISwapChain3) -> Duration {
+fn present_on(swap_chain: &IDXGISwapChain3, scheduled: Option<(Instant, Shown)>) -> Duration {
     let _zone = kn_tracy::zone!("frame generation: swap chain Present");
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
     let result = unsafe { swap_chain.Present(0, crate::host::present_flags()) };
-    let call = started.elapsed();
+    let returned = Instant::now();
+    let call = returned.duration_since(started);
     crate::host::presented(result);
     note_wait(0, call);
     PRESENTED.fetch_add(1, Relaxed);
-    shown_pacing();
+    shown_pacing(scheduled, started, returned);
     call
 }
 
@@ -2193,13 +2205,13 @@ fn pacer() {
                     let mut presenting = held(&PRESENTING);
                     let chain = presenting.as_mut().and_then(|p| {
                         let due = p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now());
-                        let (_, shown) = if due { p.waiting.pop_front()? } else { return None };
+                        let (at, shown) = if due { p.waiting.pop_front()? } else { return None };
                         let _zone = kn_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown, None)
+                        p.show(host, shown, None).map(|chain| (chain, at, shown))
                     });
                     drop(presenting);
-                    if let Some(chain) = chain {
-                        present_on(&chain);
+                    if let Some((chain, at, shown)) = chain {
+                        present_on(&chain, Some((at, shown)));
                     }
                     drop(showing);
                     held(&PRESENTING)

@@ -2,6 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod pacing;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -605,14 +607,19 @@ fn any_waiting_gate_ready() -> bool {
 /// sits behind `WaitForMemoryValueX` so asynchronous CPU UI/texture write-back
 /// jobs finish writing their bytes before consumer lists run — and only forces
 /// remaining held work if `budget` expires on an orphaned wait.
-fn release_held_at_present(late: bool) {
-    release_held_at_present_with_budget(late, present_gate_budget());
+fn release_held_at_present(late: bool) -> pacing::Outcome {
+    release_held_at_present_with_budget(late, present_gate_budget(), pacing::mode())
 }
 
-fn release_held_at_present_with_budget(late: bool, budget: std::time::Duration) {
+fn release_held_at_present_with_budget(
+    late: bool,
+    budget: std::time::Duration,
+    mode: pacing::Mode,
+) -> pacing::Outcome {
     if lock(&WAITING).is_empty() {
-        return;
+        return pacing::Outcome::default();
     }
+    let mut out = pacing::Outcome { pending: true, ..pacing::Outcome::default() };
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let mut empty = {
         let _guard = releasing(Releaser::Present);
@@ -621,25 +628,14 @@ fn release_held_at_present_with_budget(late: bool, budget: std::time::Duration) 
         lock(&WAITING).is_empty()
     };
     if !empty && !budget.is_zero() {
-        const FAST_WINDOW: std::time::Duration = std::time::Duration::from_micros(250);
-        const FAST_STEP: std::time::Duration = std::time::Duration::from_micros(25);
-        const SLEEP_STEP: std::time::Duration = std::time::Duration::from_micros(250);
         let started = std::time::Instant::now();
         loop {
             let elapsed = started.elapsed();
             if elapsed >= budget {
                 break;
             }
-            let remaining = budget - elapsed;
-            if elapsed < FAST_WINDOW {
-                let step_start = std::time::Instant::now();
-                let target = FAST_STEP.min(remaining);
-                while step_start.elapsed() < target {
-                    std::thread::yield_now();
-                }
-            } else {
-                std::thread::sleep(SLEEP_STEP.min(remaining));
-            }
+            pacing::pause(mode, started, elapsed, budget, &mut out);
+            out.probes += 1;
             if !any_waiting_gate_ready() {
                 continue;
             }
@@ -655,6 +651,7 @@ fn release_held_at_present_with_budget(late: bool, budget: std::time::Duration) 
                 break;
             }
         }
+        out.wait_us = started.elapsed().as_micros() as u64;
     }
     if !empty {
         let _guard = releasing(Releaser::Present);
@@ -663,12 +660,14 @@ fn release_held_at_present_with_budget(late: bool, budget: std::time::Duration) 
             drain_held(false);
         }
         if !lock(&WAITING).is_empty() {
+            out.forced = true;
             drain_held(true);
         }
     }
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
+    out
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
@@ -1159,8 +1158,12 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    let gate_start = pacing::start();
+    let gate = release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(start) = gate_start {
+        pacing::record(start, frame, gate);
+    }
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
@@ -1409,6 +1412,12 @@ mod tests {
     #[test]
     fn release_held_at_present_waits_for_async_value_gate_before_draining() {
         let _serial = lock(&TEST_LOCK);
+        for mode in [pacing::Mode::Legacy, pacing::Mode::Adaptive] {
+            async_value_gate(mode);
+        }
+    }
+
+    fn async_value_gate(mode: pacing::Mode) {
         let q = make_test_queue();
         let done = make_test_fence(0);
         let payload = std::sync::Arc::new(AtomicU64::new(0));
@@ -1436,7 +1445,8 @@ mod tests {
             worker_gate.store(12, Ordering::Release);
         });
 
-        release_held_at_present_with_budget(true, std::time::Duration::from_millis(100));
+        let result = release_held_at_present_with_budget(true, std::time::Duration::from_millis(100), mode);
+        assert!(!result.forced);
         assert_eq!(
             payload.load(Ordering::Acquire),
             0xCAFE_BABE_1234_5678,
@@ -1454,6 +1464,12 @@ mod tests {
     #[test]
     fn release_held_at_present_forces_past_stuck_value_gate_after_budget() {
         let _serial = lock(&TEST_LOCK);
+        for mode in [pacing::Mode::Legacy, pacing::Mode::Adaptive] {
+            stuck_value_gate(mode);
+        }
+    }
+
+    fn stuck_value_gate(mode: pacing::Mode) {
         let q = make_test_queue();
         let done = make_test_fence(0);
         let stuck_word = Box::new(AtomicU64::new(0));
@@ -1473,7 +1489,8 @@ mod tests {
 
         let started = std::time::Instant::now();
         let budget = std::time::Duration::from_millis(4);
-        release_held_at_present_with_budget(true, budget);
+        let result = release_held_at_present_with_budget(true, budget, mode);
+        assert!(result.pending && result.forced && result.wait_us >= 4_000);
         assert!(
             started.elapsed() >= budget,
             "must wait out the grace budget before forcing past an unmet gate"

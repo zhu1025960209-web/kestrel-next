@@ -903,6 +903,21 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if crate::perf_flags::pacing_trace() {
+        // Queue gaps are not GPU work. Keep graphics and compute separate:
+        // their durations can overlap and must not be summed into a frame.
+        for (rank, (ms, _, _, name)) in all.iter()
+            .filter(|(_, _, _, name)| !name.starts_with(BETWEEN))
+            .take(8)
+            .enumerate()
+        {
+            tracing::info!(
+                rank = rank + 1, frames = frames as u64,
+                us_per_frame = (ms * 1e3).round() as u64,
+                program = %name, "pacing gpu work"
+            );
+        }
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();

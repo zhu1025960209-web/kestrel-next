@@ -134,6 +134,8 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 - **Does every launch compile pipelines again?**
   - No. The startup panel counts **From cache** and **Compiled** separately. Hardware, driver or shader changes can require new work. Keep your `cache/` folder when updating.
+- **What changes on a 16 GB PC?**
+  - On PCs with up to 20 GiB of system RAM, compact mode reads the shader data needed for warm-up, limits concurrent cold compiles at startup and uses smaller upload arenas. It does not change resolution or ray tracing. To compare with the previous memory policy, run `.\start-kestrel-next.ps1 -CompactMemory 0`. In compact mode, `-UploadGrace` optionally keeps a repeatedly needed third upload arena for up to five seconds after use unless RAM is tight. This experiment is off by default.
 - **Where are my saves and settings stored?**
   - Everything lives cleanly inside the portable `data/` (saves & `settings.ini`), `cache/`, and `logs/` folders next to the launcher. Your game folder is strictly read-only.
 - **How do I get the highest FPS in dense city areas or on an 8 GB GPU?**
@@ -141,7 +143,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 - **What if Adaptive CPU LOD is already at tier 6 downtown?**
   - In `F10 → Picture`, choose a native FPS target, then enable **Adaptive LOD distance** (`[picture]` → `adaptive_lod_distance = on`). It's off by default. Sustained misses after grass and clutter reach tier 6 lower object distance to 80%, then 60% of your draw scale, subject to the minimum LOD scale of 0.15. It recovers with headroom. Trees can pop in; a manual `lod_scale` takes priority.
 - **How can I compare frame-generation stalls?**
-  - The portable launcher clears inherited `KN_*` variables. Use explicit options, e.g. `.\start-kestrel-next.ps1 -FsrFgProxy 1 -FsrFgVersion 4.0 -EvenPacing 1 -NoTearing 1 -SwapBuffers 2`. Repeat with only `-SwapBuffers 3` changed. Check the `swap chain:` and `present breakdown` lines in the play log for the actual path, time per native frame and memory headroom. These flags do not turn on FG in the menu.
+  - Keep the default three buffers. Run `.\start-kestrel-next.ps1 -PacingTrace` twice on the same route, with frame generation on and off in F10. Compare `submission window` (roughly five seconds) and `present breakdown` (a one-second sample). For internally paced frame generation, `pacer deadlines` compares scheduled times to Present calls, not display scan-out. Add `-ProfileGpu` for GPU timestamps; these can affect performance.
 - **Something isn't working — how do I check what's wrong?**
   - Double-click **`doctor-kestrel-next.cmd`**. It checks your Windows build, CPU, RAM/pagefile, GPU driver, Direct3D 12 features, NVIDIA shader heap, audio device, and game files in one second, and prints exact fix tips.
 
